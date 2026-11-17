@@ -79,7 +79,38 @@ app sets no user).
 | New | `apps/server/src/services/session_users.rs`, `apps/server/src/routes/session_users.rs`, `apps/dashboard/src/routes/_authenticated/projects/$id/-components/total-users-kpi.tsx`, `…/-components/total-users-read.ts` |
 | Touched | `apps/server/src/models/session.rs`, `apps/server/src/services/session.rs`, `apps/server/src/services/mod.rs`, `apps/server/src/routes/mod.rs`, `apps/server/src/openapi.rs`, `apps/dashboard/src/features/release/api/queries.ts` (`sessionUsers`), `apps/dashboard/src/routes/_authenticated/projects/$id/-components/overview-panels.tsx` (exports `Kpi` and `KpiPlaceholder`; the `extra` slot on `KpiRow` with its layout, `ROW_WITH_EXTRA` and `EXTRA_SLOT`; the note's window wording), `apps/dashboard/src/routes/_authenticated/projects/$id/index.tsx` (the card, and the all-time read in the loader) |
 
-### Shared by both
+### 3. Debug file uploads failing with "database is locked"
+
+A bug fix, not a feature: `sentry-cli debug-files upload` (fastlane's
+`sentry_debug_files_upload`) failed with a 500 `DatabaseError` on
+`difs/assemble` while the server was busy, and retrying did not help. SQLite
+has one write lock; the fix changes who holds it, and for how long.
+
+- **The assemble request takes the lock at `BEGIN`.** `enqueue_assembly`
+  checks the chunks (a read) and then writes the job. With a plain `BEGIN`,
+  SQLite answers that write with `SQLITE_BUSY` at once whenever another
+  connection is writing, without waiting out `busy_timeout`: in production, a
+  500 within milliseconds, mostly while the assembly worker stored the files
+  the previous attempt had queued. It now uses `db::begin_write`, as the
+  digest does.
+- **A job's chunks are deleted after it commits**, one statement each
+  (`delete_unheld_chunks`). Freeing a 10 MB chunk took 1.2 to 1.5 s on the
+  server, and the job held the lock for all of them, so a large dSYM made every
+  other writer (events included) time out after 5 s. A chunk that cannot be
+  deleted is logged and left behind; the job is still done.
+- **A DIF job writes its files before it takes the lock** (`put_file`, then
+  `record_file` inside the transaction), so no writer waits on the disk for a
+  SymCache.
+
+Upstream has the same code. If an upstream merge brings its own fix, prefer
+it and keep the tests.
+
+| | Files |
+|---|---|
+| New | `apps/server/tests/integration/proxyman_upload_lock_test.rs` |
+| Touched | `apps/server/src/services/sourcemap.rs` (`enqueue_assembly`, `store_file` split into `put_file` and `record_file`, `finish_job`, `release_job_chunks`, `delete_unheld_chunks`, `assemble_bundle_inner`), `apps/server/src/services/debug_file.rs` (`assemble_dif_for_job`), `apps/server/src/workers/sourcemap_assembly.rs` (`mark_failure`), `apps/server/tests/integration/mod.rs` |
+
+### Shared by 1 and 2
 
 - Copy: a top-level `proxyman` namespace at the top of each
   `apps/dashboard/src/shared/i18n/messages/*.json` (all five locales).

@@ -17,7 +17,10 @@ use crate::services::jvm::{
 };
 use crate::services::native::{MACHO_FILE_TYPE, SYMCACHE_FILE_TYPE};
 use crate::services::source_bundle::bundle_manifest;
-use crate::services::sourcemap::{finish_job, join_chunks, store_file};
+// Proxyman: put_file, record_file and delete_unheld_chunks (PROXYMAN.md).
+use crate::services::sourcemap::{
+    delete_unheld_chunks, finish_job, join_chunks, put_file, record_file,
+};
 use crate::services::sourcemap_store::SourceMapStore;
 
 /// Sentry's `_proguard_file_re`.
@@ -97,11 +100,20 @@ pub async fn assemble_dif_for_job(
     };
 
     let covered = files.is_empty();
-    let mut tx = pool.begin().await?;
+    // Proxyman: on disk before the transaction, so the write lock is never
+    // held on the disk: a dSYM's SymCaches run to tens of MB. The store is
+    // idempotent, so a job that fails after this is retried as it would be
+    // anyway.
+    let mut stored = Vec::with_capacity(files.len());
     for (uuid, file_type, bytes) in files {
-        store_file(&mut tx, store, job.project_id, uuid, file_type, bytes).await?;
+        stored.push((uuid, file_type, put_file(store, bytes).await?));
     }
-    finish_job(&mut tx, Some(job.id), chunks).await?;
+    // Write-first (the first INSERT takes the lock): a plain BEGIN.
+    let mut tx = pool.begin().await?;
+    for (uuid, file_type, file) in &stored {
+        record_file(&mut tx, job.project_id, *uuid, file_type, file).await?;
+    }
+    let released = finish_job(&mut tx, Some(job.id), chunks).await?;
     if covered {
         // Nothing holds this file's bytes, on purpose: a re-upload must not
         // take it for a replaced one.
@@ -112,6 +124,8 @@ pub async fn assemble_dif_for_job(
             .await?;
     }
     tx.commit().await?;
+    // Proxyman: the chunks go after the commit (delete_unheld_chunks).
+    delete_unheld_chunks(pool, &released).await;
     Ok(())
 }
 

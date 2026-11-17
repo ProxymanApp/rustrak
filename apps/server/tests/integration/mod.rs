@@ -34,6 +34,8 @@ mod products_test;
 mod projects_api_test;
 // Proxyman: remember me and total users (PROXYMAN.md).
 mod proxyman_test;
+// Proxyman: debug file uploads and SQLite's write lock (PROXYMAN.md).
+mod proxyman_upload_lock_test;
 mod quota_enforcement_test;
 mod rate_limit_test;
 mod rbac_api_test;
