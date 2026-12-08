@@ -577,8 +577,10 @@ async fn assemble_bundle_inner(
         .await?;
     }
 
-    finish_job(&mut tx, job_id, chunk_checksums).await?;
+    // Proxyman: the chunks go after the commit (delete_unheld_chunks).
+    let released = finish_job(&mut tx, job_id, chunk_checksums).await?;
     tx.commit().await?;
+    delete_unheld_chunks(pool, &released).await;
 
     Ok(())
 }
@@ -619,8 +621,10 @@ pub(crate) async fn join_chunks(
 }
 
 /// Stores `file_bytes` in the CAS and records it as `project_id`'s
-/// `file_type` for `debug_uuid`. A re-upload for the same debug ID wins, as
-/// in Sentry, which resolves to the newest file.
+/// `file_type` for `debug_uuid`.
+///
+/// Proxyman: split into [`put_file`] and [`record_file`], so a DIF job writes
+/// its files before it takes the write lock (PROXYMAN.md).
 pub(crate) async fn store_file(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     store: &dyn SourceMapStore,
@@ -629,6 +633,23 @@ pub(crate) async fn store_file(
     file_type: &str,
     file_bytes: Bytes,
 ) -> AppResult<()> {
+    let file = put_file(store, file_bytes).await?;
+    record_file(tx, project_id, debug_uuid, file_type, &file).await
+}
+
+/// Proxyman: a file in the CAS, not yet recorded for any debug ID.
+pub(crate) struct StoredFile {
+    key: String,
+    size: i32,
+}
+
+/// Proxyman: writes `file_bytes` to the CAS, keyed by their SHA-1.
+/// Idempotent, so it needs no transaction, and one that holds the write lock
+/// should not wait on the disk.
+pub(crate) async fn put_file(
+    store: &dyn SourceMapStore,
+    file_bytes: Bytes,
+) -> AppResult<StoredFile> {
     let mut fhasher = sha1::Sha1::new();
     fhasher.update(&file_bytes);
     let storage_key = hex::encode(fhasher.finalize());
@@ -641,6 +662,25 @@ pub(crate) async fn store_file(
         .put(&storage_key, file_bytes)
         .await
         .map_err(|e| AppError::Internal(format!("failed to store source file: {}", e)))?;
+    Ok(StoredFile {
+        key: storage_key,
+        size: file_size,
+    })
+}
+
+/// Proxyman: records `file` as `project_id`'s `file_type` for `debug_uuid`.
+/// A re-upload for the same debug ID wins, as in Sentry, which resolves to
+/// the newest file.
+pub(crate) async fn record_file(
+    tx: &mut sqlx::Transaction<'_, crate::db::Db>,
+    project_id: i32,
+    debug_uuid: Uuid,
+    file_type: &str,
+    file: &StoredFile,
+) -> AppResult<()> {
+    // An owned key, so the binds below stay upstream's lines.
+    let storage_key = file.key.clone();
+    let file_size = file.size;
 
     // Insert, then select: an upsert's RETURNING is empty on conflict.
     sqlx::query(
@@ -688,17 +728,20 @@ pub(crate) async fn job_chunks(pool: &DbPool, job_id: i64) -> AppResult<Vec<Stri
     .await?)
 }
 
-/// Marks a worker-owned job `ok` and lets its chunks go; without a job,
-/// deletes `chunk_checksums` that no job holds.
+/// Marks a worker-owned job `ok` and drops its hold on its chunks.
+///
+/// Proxyman: returns the chunks to pass to [`delete_unheld_chunks`] once `tx`
+/// commits (without a job, `chunk_checksums`) instead of deleting them in
+/// it (PROXYMAN.md).
 pub(crate) async fn finish_job(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     job_id: Option<i64>,
     chunk_checksums: &[String],
-) -> AppResult<()> {
+) -> AppResult<Vec<String>> {
     let Some(job_id) = job_id else {
-        return delete_unheld_chunks(tx, chunk_checksums).await;
+        return Ok(chunk_checksums.to_vec());
     };
-    release_job_chunks(tx, job_id).await?;
+    let released = release_job_chunks(tx, job_id).await?;
     let updated = sqlx::query(
         "UPDATE assembly_jobs SET state = 'ok', detail = NULL, updated_at = CURRENT_TIMESTAMP \
          WHERE id = $1 AND state = 'assembling'",
@@ -711,36 +754,48 @@ pub(crate) async fn finish_job(
             "assembly job {job_id} was not assembling"
         )));
     }
-    Ok(())
+    Ok(released)
 }
 
-/// Drops a job's hold on its chunks and deletes those no other job holds.
+/// Drops a job's hold on its chunks.
+///
+/// Proxyman: returns them for [`delete_unheld_chunks`] once `tx` commits.
 pub(crate) async fn release_job_chunks(
     tx: &mut sqlx::Transaction<'_, crate::db::Db>,
     job_id: i64,
-) -> AppResult<()> {
-    let checksums: Vec<String> =
+) -> AppResult<Vec<String>> {
+    Ok(
         sqlx::query_scalar("DELETE FROM assembly_job_chunks WHERE job_id = $1 RETURNING checksum")
             .bind(job_id)
             .fetch_all(&mut **tx)
-            .await?;
-    delete_unheld_chunks(tx, &checksums).await
+            .await?,
+    )
 }
 
-async fn delete_unheld_chunks(
-    tx: &mut sqlx::Transaction<'_, crate::db::Db>,
-    checksums: &[String],
-) -> AppResult<()> {
-    for checksum in checksums {
-        sqlx::query(
+/// Deletes those of `checksums` no job holds.
+///
+/// Proxyman: each in a statement of its own, after the job's transaction has
+/// committed (PROXYMAN.md).
+///
+/// Freeing a chunk's pages is the slow part of a job (up to 10 MB each, over
+/// a second on a small disk), and every other writer waits on SQLite's one
+/// write lock meanwhile. Inside the job's transaction, a job of a few chunks
+/// held it past `busy_timeout` and failed the writers in line, events
+/// included. A chunk left behind only takes space, so a failure is logged.
+pub(crate) async fn delete_unheld_chunks(pool: &DbPool, checksums: &[String]) {
+    let mut seen = std::collections::HashSet::new();
+    for checksum in checksums.iter().filter(|c| seen.insert(c.as_str())) {
+        let deleted = sqlx::query(
             "DELETE FROM chunk WHERE checksum = $1 \
              AND NOT EXISTS (SELECT 1 FROM assembly_job_chunks WHERE checksum = $1)",
         )
         .bind(checksum)
-        .execute(&mut **tx)
-        .await?;
+        .execute(pool)
+        .await;
+        if let Err(e) = deleted {
+            log::warn!("Could not delete chunk {checksum}: {e}");
+        }
     }
-    Ok(())
 }
 
 fn manifest_files(manifest: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
@@ -1084,7 +1139,13 @@ pub async fn enqueue_assembly(
     // INSERT ... ON CONFLICT: re-queue if the existing job errored, otherwise leave it.
     // Keep ownership rows in the same transaction so a worker cannot complete
     // between the job update and the reference insert.
-    let mut tx = pool.begin().await?;
+    //
+    // Proxyman: read-then-write, so the write lock is taken at BEGIN
+    // (db::begin_write, PROXYMAN.md).
+    // With a plain BEGIN, the INSERT after the chunk check failed at once with
+    // "database is locked" whenever another writer held the lock, without
+    // waiting out busy_timeout: a 500 for `sentry-cli debug-files upload`.
+    let mut tx = crate::db::begin_write(pool).await?;
     let mut missing = Vec::new();
     for checksum in new.chunks {
         let present: bool =

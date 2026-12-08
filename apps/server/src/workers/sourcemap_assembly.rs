@@ -6,7 +6,10 @@ use crate::db::DbPool;
 use crate::error::AppResult;
 use crate::models::source_file::{AssemblyJob, DIF_JOB_KIND};
 use crate::services::debug_file::assemble_dif_for_job;
-use crate::services::sourcemap::{assemble_bundle_for_job, job_chunks, release_job_chunks};
+// Proxyman: delete_unheld_chunks (PROXYMAN.md).
+use crate::services::sourcemap::{
+    assemble_bundle_for_job, delete_unheld_chunks, job_chunks, release_job_chunks,
+};
 use crate::services::sourcemap_store::SourceMapStore;
 
 /// Wakes the [`AssemblyWorker`] when a job is queued.
@@ -126,10 +129,14 @@ impl AssemblyWorker {
         .bind(detail)
         .fetch_one(&mut *tx)
         .await?;
-        if failed {
-            release_job_chunks(&mut tx, job_id).await?;
-        }
+        // Proxyman: the chunks go after the commit (delete_unheld_chunks).
+        let released = if failed {
+            release_job_chunks(&mut tx, job_id).await?
+        } else {
+            Vec::new()
+        };
         tx.commit().await?;
+        delete_unheld_chunks(&self.pool, &released).await;
         Ok(())
     }
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Keep Rustrak's disk from filling up (prune debug files, watch /health)
+Documentation=https://github.com/ProxymanApp/rustrak/blob/main/PROXYMAN.md
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+# Optional overrides (WEBHOOK_URL, RAW_DAYS, WARN_PCT, ...), see the script's docstring.
+EnvironmentFile=-/etc/default/rustrak-disk-guard
+ExecStart=/usr/bin/python3 /usr/local/bin/rustrak-disk-guard check
+StateDirectory=rustrak-disk-guard
+# Below Rustrak and nginx for CPU and disk.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# The first prune of a full disk can take a while; later runs take seconds.
+TimeoutStartSec=2h
